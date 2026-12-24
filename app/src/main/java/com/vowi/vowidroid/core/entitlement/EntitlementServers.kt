@@ -21,6 +21,9 @@ object EntitlementServers {
         "310490" to "https://eas3.msg.t-mobile.com/ts43",
         "310660" to "https://eas3.msg.t-mobile.com/ts43",
         "310800" to "https://eas3.msg.t-mobile.com/ts43",
+        // AT&T US and its MVNOs are deliberately absent. Their iPhone bundles all name
+        // https://sentitlement2.mobile.att.net, but that host serves no TS.43 endpoint: entitlement
+        // there is a POST of gzipped JSON to /WFC, AT&T's own web service, which this client does not speak.
     )
 
     /** The server for a SIM's home network, or null when none is known. */
