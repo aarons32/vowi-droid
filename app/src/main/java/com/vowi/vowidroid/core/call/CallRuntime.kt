@@ -96,8 +96,8 @@ class CallRuntime(private val session: ImsSession, private val codecs: AudioCode
         val inviteTarget: String,
         val from: String,
         var to: String,
-        val branch: String,
-        val inviteCseq: Long,
+        var branch: String,
+        var inviteCseq: Long,
         val invite: SipMessage?,
         val respond: ((ByteArray) -> Unit)?,
         var routes: List<String>,
@@ -108,6 +108,10 @@ class CallRuntime(private val session: ImsSession, private val codecs: AudioCode
         val pracked = HashSet<String>()
         var sessionExpires = 0
         var sessionTimer: ScheduledFuture<*>? = null
+
+        /** Sends this INVITE again at the given session interval, after a 422. */
+        var resend: ((Int) -> Unit)? = null
+        var sessionRetried = false
 
         /** Serializes our own hold and resume offers. */
         val renegotiation = Any()
@@ -150,6 +154,10 @@ class CallRuntime(private val session: ImsSession, private val codecs: AudioCode
         return dialog.media
     }
 
+    /** Raised to the network's own minimum by the first 422, so later calls do not pay the round trip. */
+    @Volatile
+    private var sessionInterval = DEFAULT_SESSION_INTERVAL
+
     // --- Outgoing ------------------------------------------------------------
 
     /**
@@ -174,12 +182,13 @@ class CallRuntime(private val session: ImsSession, private val codecs: AudioCode
         val media = RtpMedia(session.tunnel.stack, session.localIp, codecs)
         val from = if (hideCallerId == true) "\"Anonymous\" <sip:anonymous@anonymous.invalid>;tag=${session.fromTag}" else "<$fromIdentity>;tag=${session.fromTag}"
         val to = "<$target>"
+        val buildInvite = fun(inviteBranch: String, inviteCseq: Long, interval: Int): ByteArray {
         val builder = SipBuilder.request("INVITE", target)
-            .header("Via", session.viaHeader(branch))
+            .header("Via", session.viaHeader(inviteBranch))
             .header("Max-Forwards", "70")
         for ((name, value) in session.securityHeaders()) builder.header(name, value)
         for ((name, value) in session.routeHeaders()) builder.header(name, value)
-        builder.header("From", from).header("To", to).header("Call-ID", callId).header("CSeq", "$cseq INVITE")
+        builder.header("From", from).header("To", to).header("Call-ID", callId).header("CSeq", "$inviteCseq INVITE")
             .header("Contact", dialogContact())
             .header("P-Preferred-Identity", "<$preferredIdentity>")
             .header("P-Preferred-Service", MMTEL_SERVICE_URN)
@@ -193,10 +202,12 @@ class CallRuntime(private val session: ImsSession, private val codecs: AudioCode
         builder.header("User-Agent", session.userAgent)
             .header("Allow", ALLOW)
             .header("Supported", "100rel, timer, replaces")
-            .header("Session-Expires", "1800;refresher=uac")
-            .header("Min-SE", "90")
+            .header("Session-Expires", "$interval;refresher=uac")
+            .header("Min-SE", "$MIN_SESSION_INTERVAL")
             .header("Accept", "application/sdp")
             .body("application/sdp", media.offerSdp())
+        return builder.build()
+        }
         val dialog = Dialog(
             public = Call(callId, digits, outgoing = true, state = CallState.DIALING, startedAt = System.currentTimeMillis(), conference = conference),
             callId = callId, target = target, inviteTarget = target, from = from, to = to, branch = branch, inviteCseq = cseq,
@@ -206,7 +217,7 @@ class CallRuntime(private val session: ImsSession, private val codecs: AudioCode
         val key = "$callId:$cseq:INVITE"
         try {
             session.beginTransaction(key, dialog.responses)
-            val packet = builder.build()
+            val packet = buildInvite(branch, cseq, sessionInterval)
             CoreLog.d(TAG, "INVITE headers: ${SipTrace.headerLine(packet)}")
             session.send(packet)
         } catch (error: Exception) {
@@ -214,6 +225,21 @@ class CallRuntime(private val session: ImsSession, private val codecs: AudioCode
             media.close()
             calls.remove(callId)
             throw ImsException("send SIP INVITE: ${error.message}", error)
+        }
+        dialog.resend = { interval ->
+            val nextBranch = Rng.bytes(12).toHex()
+            val nextCseq = session.nextCseq()
+            dialog.branch = nextBranch
+            dialog.inviteCseq = nextCseq
+            val nextKey = "$callId:$nextCseq:INVITE"
+            session.beginTransaction(nextKey, dialog.responses)
+            try {
+                session.send(buildInvite(nextBranch, nextCseq, interval))
+            } catch (error: Exception) {
+                session.endTransaction(nextKey)
+                throw error
+            }
+            Thread({ watchOutgoing(dialog, nextKey) }, "vowi-call-invite").apply { isDaemon = true }.start()
         }
         CoreLog.i(TAG, if (conference) "conference call started" else "outgoing call started")
         Thread({ watchOutgoing(dialog, key) }, "vowi-call-invite").apply { isDaemon = true }.start()
@@ -263,6 +289,7 @@ class CallRuntime(private val session: ImsSession, private val codecs: AudioCode
                     if (!dialog.terminated) CoreLog.d(TAG, "SIP ${response.statusCode} headers: ${SipTrace.headerLine(response)}")
                     runCatching { sendFailureAck(dialog, response, dialog.branch, dialog.inviteCseq, dialog.inviteTarget.ifEmpty { dialog.target }) }
                         .exceptionOrNull()?.let { CoreLog.w(TAG, "rejected INVITE ACK failed: ${it.message}") }
+                    if (response.statusCode == 422 && !dialog.terminated && retrySession(dialog, response)) return
                     // CANCEL ends with 487; that is our own hang-up, not a network rejection.
                     finish(dialog.callId, if (dialog.terminated) CallState.ENDED else CallState.FAILED, response.statusCode, diagnostic)
                 }
@@ -279,6 +306,23 @@ class CallRuntime(private val session: ImsSession, private val codecs: AudioCode
      * carry no SDP, or repeat it; the media from the 183 then stands. Returns
      * why the call cannot go on, or null.
      */
+    /**
+     * RFC 4028: a 422 names the smallest session interval the network will take.
+     * Adopt it and send the INVITE again; the rejected one is already acknowledged.
+     */
+    private fun retrySession(dialog: Dialog, response: SipMessage): Boolean {
+        if (dialog.sessionRetried) return false
+        val minimum = response.value("Min-SE").trim().substringBefore(';').trim().toIntOrNull() ?: return false
+        if (minimum <= sessionInterval || minimum > MAX_SESSION_INTERVAL) return false
+        val resend = dialog.resend ?: return false
+        dialog.sessionRetried = true
+        sessionInterval = minimum
+        CoreLog.i(TAG, "the network wants a session interval of ${minimum}s; sending the INVITE again")
+        return runCatching { resend(minimum) }
+            .onFailure { CoreLog.w(TAG, "sending the INVITE again failed: ${it.message}") }
+            .isSuccess
+    }
+
     private fun acceptFinalAnswer(dialog: Dialog, response: SipMessage): Exception? {
         if (response.body.isEmpty()) {
             if (dialog.media.ready) {
@@ -945,6 +989,9 @@ class CallRuntime(private val session: ImsSession, private val codecs: AudioCode
             }
         }
         const val CALL_WAITING_ALERT = "<urn:alert:service:call-waiting>"
+        private const val DEFAULT_SESSION_INTERVAL = 1800
+        private const val MIN_SESSION_INTERVAL = 90
+        private const val MAX_SESSION_INTERVAL = 86_400
         private const val ALLOW = "INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, PRACK, UPDATE, INFO"
         const val MMTEL_SERVICE_URN = com.vowi.vowidroid.core.ims.MMTEL_SERVICE_URN
         const val MMTEL_FEATURE_TAG = com.vowi.vowidroid.core.ims.MMTEL_FEATURE_TAG

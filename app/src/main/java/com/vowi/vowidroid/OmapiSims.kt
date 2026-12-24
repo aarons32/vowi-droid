@@ -41,7 +41,7 @@ interface DirectSims {
     /** The card in [slot], or null when it could not be read; [label] is Android's name for the SIM, if it has one. */
     fun readCard(slot: Int, label: String): FoundCard?
     fun identity(slot: Int): SimIdentity
-    fun authenticate(slot: Int, expectedIccid: String, challenge: AkaChallenge): AkaResult
+    fun authenticate(slot: Int, expectedIccid: String, challenge: AkaChallenge, imsContext: Boolean = false): AkaResult
 }
 
 /** What a card needs to know to let VowiDroid in; usable on every Android version. */
@@ -115,7 +115,7 @@ class OmapiSims(context: Context, private val onChange: () -> Unit) : DirectSims
     override fun readCard(slot: Int, label: String): FoundCard? {
         val location = SimLocation.PhoneSlot(slot)
         return try {
-            withUsim(slot) { card ->
+            withApplication(slot, USIM_AID) { card ->
                 val iccid = Usim.readIccid(card)
                 // A PIN-locked card still gives its ICCID, which says whose it is.
                 val identity = try {
@@ -139,13 +139,21 @@ class OmapiSims(context: Context, private val onChange: () -> Unit) : DirectSims
         }
     }
 
-    override fun identity(slot: Int): SimIdentity = withUsim(slot) { Usim.readIdentity(it) }
+    override fun identity(slot: Int): SimIdentity = withApplication(slot, USIM_AID) { Usim.readIdentity(it) }
 
-    override fun authenticate(slot: Int, expectedIccid: String, challenge: AkaChallenge): AkaResult =
-        withUsim(slot) { Usim.authenticate(it, challenge, expectedIccid) }
+    override fun authenticate(slot: Int, expectedIccid: String, challenge: AkaChallenge, imsContext: Boolean): AkaResult {
+        // The IMS challenge belongs to the ISIM; a card without one keeps answering from the USIM.
+        if (imsContext) {
+            runCatching { return withApplication(slot, ISIM_AID) { Usim.authenticateIms(it, challenge, expectedIccid) } }
+                .exceptionOrNull()
+                ?.let { if (it !is UsimUnavailableException) throw it }
+            Log.w(TAG, "SIM ${slot + 1}: no ISIM on the card; asking the USIM")
+        }
+        return withApplication(slot, USIM_AID) { Usim.authenticate(it, challenge, expectedIccid) }
+    }
 
-    /** Opens a channel on the USIM in [slot] for [block] and closes it again, so the modem keeps its channels. */
-    private fun <T> withUsim(slot: Int, block: (UsimChannel) -> T): T {
+    /** Opens a channel on [aid] in [slot] for [block] and closes it again, so the modem keeps its channels. */
+    private fun <T> withApplication(slot: Int, aid: ByteArray, block: (UsimChannel) -> T): T {
         val service = service?.takeIf { it.isConnected } ?: throw SimCardException("the secure element service is not connected")
         val reader = reader(service, slot) ?: throw SimCardException("this phone has no OMAPI reader for SIM slot ${slot + 1}")
         return synchronized(locks.getOrPut(slot) { Any() }) {
@@ -157,7 +165,7 @@ class OmapiSims(context: Context, private val onChange: () -> Unit) : DirectSims
             }
             try {
                 val channel = try {
-                    session.openLogicalChannel(USIM_AID)
+                    session.openLogicalChannel(aid)
                 } catch (_: SecurityException) {
                     throw CardAccessDeniedException()
                 } catch (_: NoSuchElementException) {
@@ -222,5 +230,8 @@ class OmapiSims(context: Context, private val onChange: () -> Unit) : DirectSims
 
         /** The USIM's AID prefix (TS 31.102 §4): a partial DF name that selects the card's first USIM. */
         private val USIM_AID = "A0000000871002".hexToBytes()
+
+        /** The ISIM's AID prefix (TS 31.103 §4); IMS registration authenticates against it. */
+        private val ISIM_AID = Usim.ISIM_AID_PREFIX.hexToBytes()
     }
 }

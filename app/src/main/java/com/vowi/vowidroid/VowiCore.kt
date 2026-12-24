@@ -271,13 +271,19 @@ object VowiCore {
                 }
 
                 override val aka: AkaProvider = object : AkaProvider {
-                    override fun authenticate(identity: SimIdentity, challenge: AkaChallenge): AkaResult {
+                    override fun authenticate(identity: SimIdentity, challenge: AkaChallenge): AkaResult =
+                        answer(identity, challenge, imsContext = false)
+
+                    override fun authenticateIms(identity: SimIdentity, challenge: AkaChallenge): AkaResult =
+                        answer(identity, challenge, imsContext = true)
+
+                    private fun answer(identity: SimIdentity, challenge: AkaChallenge, imsContext: Boolean): AkaResult {
                         val card = placed[lineId] ?: throw AkaException("the SIM card is not in")
                         return when (val location = card.location) {
                             is SimLocation.PhoneSlot ->
-                                if (card.direct) direct().authenticate(location.slot, identity.iccid, challenge)
-                                else sims.authenticate(location.slot, lineStore.all().firstOrNull { it.id == lineId }?.subscriptionId ?: -1, challenge)
-                            is SimLocation.UsbReader -> usbReaders.authenticate(location.device, identity.iccid, challenge)
+                                if (card.direct) direct().authenticate(location.slot, identity.iccid, challenge, imsContext)
+                                else sims.authenticate(location.slot, lineStore.all().firstOrNull { it.id == lineId }?.subscriptionId ?: -1, challenge, imsContext)
+                            is SimLocation.UsbReader -> usbReaders.authenticate(location.device, identity.iccid, challenge, imsContext)
                         }
                     }
                 }
