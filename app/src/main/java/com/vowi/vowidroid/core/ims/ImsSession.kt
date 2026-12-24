@@ -303,9 +303,9 @@ class ImsSession(
             val (security, useSecurity) = securityFrom(response)
             val akaChallenge = Digest.challengeFromNonce(challenge.nonce)
             val result = try {
-                aka.authenticate(identity, akaChallenge)
+                aka.authenticateIms(identity, akaChallenge)
             } catch (error: AkaException) {
-                throw ImsException("${if (isAtt) "ISIM" else "USIM"} AKA authentication failed: ${error.message}", error)
+                throw ImsException("IMS AKA authentication failed: ${error.message}", error)
             }
             val auts = result.auts
             if (auts != null) {
