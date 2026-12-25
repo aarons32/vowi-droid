@@ -143,12 +143,13 @@ class UsbSimReaders(context: Context, private val onChange: () -> Unit) {
     }
 
     /** AKA on the card in [device]; [expectedIccid] makes sure it is still the line's card. */
-    fun authenticate(device: String, expectedIccid: String, challenge: AkaChallenge): AkaResult {
+    fun authenticate(device: String, expectedIccid: String, challenge: AkaChallenge, imsContext: Boolean = false): AkaResult {
         val handle = handle(device)
         synchronized(handle.lock) {
             handle.parked = false
             handle.reader.powerOn()
-            return Usim.authenticate(handle.toolkit, challenge, expectedIccid)
+            return if (imsContext) Usim.authenticateIms(handle.toolkit, challenge, expectedIccid)
+            else Usim.authenticate(handle.toolkit, challenge, expectedIccid)
         }
     }
 

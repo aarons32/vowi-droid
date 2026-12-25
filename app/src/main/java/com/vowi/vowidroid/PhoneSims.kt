@@ -110,18 +110,31 @@ class PhoneSims(context: Context) {
     fun airplaneMode(): Boolean = Settings.Global.getInt(app.contentResolver, Settings.Global.AIRPLANE_MODE_ON, 0) == 1
 
     @SuppressLint("MissingPermission")
-    fun authenticate(slot: Int, fallbackSubscriptionId: Int, challenge: AkaChallenge): AkaResult {
+    fun authenticate(slot: Int, fallbackSubscriptionId: Int, challenge: AkaChallenge, imsContext: Boolean = false): AkaResult {
         val (phone, _, _) = target(slot, fallbackSubscriptionId)
-        // RAND/AUTN go to the USIM's AUTHENTICATE command in the 3G context;
+        // RAND/AUTN go to the card's AUTHENTICATE command in the 3G context;
         // the card's response comes back unchanged (tag DB or DC).
         val input = concat(byteArrayOf(16), challenge.rand, byteArrayOf(16), challenge.autn)
-        val response = try {
-            phone.getIccAuthentication(TelephonyManager.APPTYPE_USIM, TelephonyManager.AUTHTYPE_EAP_AKA, Base64.encodeToString(input, Base64.NO_WRAP))
-        } catch (error: SecurityException) {
-            PermissionDenials.report(AppPermissions.Need.SIM_ACCESS, R.string.denial_sim_auth)
-            throw AkaException("SIM access is not granted: ${error.message}", error)
-        } catch (error: RuntimeException) {
-            throw AkaException("the SIM could not be asked to authenticate: ${error.message}", error)
+        val encoded = Base64.encodeToString(input, Base64.NO_WRAP)
+        // A card carrying an ISIM keys it separately from the USIM, so the IMS challenge has to go to the
+        // ISIM: a USIM answer fails the MAC check. The ePDG's EAP-AKA is the USIM's, and stays there.
+        val applications =
+            if (imsContext) intArrayOf(TelephonyManager.APPTYPE_ISIM, TelephonyManager.APPTYPE_USIM)
+            else intArrayOf(TelephonyManager.APPTYPE_USIM)
+        var response: String? = null
+        for (application in applications) {
+            response = try {
+                phone.getIccAuthentication(application, TelephonyManager.AUTHTYPE_EAP_AKA, encoded)
+            } catch (error: SecurityException) {
+                PermissionDenials.report(AppPermissions.Need.SIM_ACCESS, R.string.denial_sim_auth)
+                throw AkaException("SIM access is not granted: ${error.message}", error)
+            } catch (error: RuntimeException) {
+                throw AkaException("the SIM could not be asked to authenticate: ${error.message}", error)
+            }
+            if (response != null) break
+            if (application == TelephonyManager.APPTYPE_ISIM) {
+                Log.w(TAG, "SIM ${slot + 1}: the ISIM did not answer the IMS challenge; asking the USIM")
+            }
         }
         if (response == null) {
             // Android returns nothing both for a card that rejected the network and for a missing grant.

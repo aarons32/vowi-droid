@@ -32,6 +32,9 @@ interface UsimChannel : SmartCard
 object Usim {
     private const val USIM_AID_PREFIX = "A0000000871002"
 
+    /** The ISIM's AID prefix (TS 31.103 §4). A card that has one keys it apart from the USIM. */
+    const val ISIM_AID_PREFIX = "A0000000871004"
+
     /** EF_ICCID under the MF. */
     fun readIccid(card: SmartCard): String {
         selectMf(card)
@@ -47,22 +50,23 @@ object Usim {
             selectAdf(card)
             return USIM_AID_PREFIX.hexToBytes()
         }
+        val usim = findApplication(card, USIM_AID_PREFIX) ?: throw UsimUnavailableException()
+        selectApplication(card, usim)
+        return usim
+    }
+
+    /** The AID of the application whose own begins with [prefix], or null when EF_DIR lists none. */
+    fun findApplication(card: SmartCard, prefix: String): ByteArray? {
         selectMf(card)
         selectFile(card, 0x2f, 0x00, "EF_DIR")
-        var aid: ByteArray? = null
         for (record in 1..32) {
             val response = card.transmit(byteArrayOf(0x00, 0xb2.toByte(), record.toByte(), 0x04, 0x00))
             if (response.sw == 0x6a83 || response.sw == 0x9402) break
             if (response.sw != 0x9000) continue
             val found = findTlv(response.data, 0x4f) ?: continue
-            if (found.toHex().uppercase().startsWith(USIM_AID_PREFIX)) {
-                aid = found
-                break
-            }
+            if (found.toHex().uppercase().startsWith(prefix)) return found
         }
-        val usim = aid ?: throw UsimUnavailableException()
-        selectApplication(card, usim)
-        return usim
+        return null
     }
 
     /**
@@ -113,6 +117,24 @@ object Usim {
     fun authenticate(card: SmartCard, challenge: AkaChallenge, expectedIccid: String? = null): AkaResult {
         if (expectedIccid != null && !readIccid(card).equals(expectedIccid.trimEnd('f', 'F'), ignoreCase = true)) throw CardChangedException()
         selectUsim(card)
+        return runAuthenticate(card, challenge)
+    }
+
+    /**
+     * AUTHENTICATE for IMS registration. A card carrying an ISIM keys it apart from the
+     * USIM, so the IMS challenge is the ISIM's and a USIM answer fails the MAC check; a
+     * card without one answers from the USIM. A [UsimChannel] is bound to the application
+     * its channel was opened on, so the caller picks it there instead.
+     */
+    fun authenticateIms(card: SmartCard, challenge: AkaChallenge, expectedIccid: String? = null): AkaResult {
+        if (expectedIccid != null && !readIccid(card).equals(expectedIccid.trimEnd('f', 'F'), ignoreCase = true)) throw CardChangedException()
+        if (card is UsimChannel) return runAuthenticate(card.also { selectAdf(it) }, challenge)
+        val isim = findApplication(card, ISIM_AID_PREFIX) ?: return authenticate(card, challenge)
+        selectApplication(card, isim)
+        return runAuthenticate(card, challenge)
+    }
+
+    private fun runAuthenticate(card: SmartCard, challenge: AkaChallenge): AkaResult {
         val command = byteArrayOf(0x00, 0x88.toByte(), 0x00, 0x81.toByte(), 0x22, 0x10) + challenge.rand + byteArrayOf(0x10) + challenge.autn + byteArrayOf(0x00)
         val response = card.transmit(command)
         return when (response.sw) {

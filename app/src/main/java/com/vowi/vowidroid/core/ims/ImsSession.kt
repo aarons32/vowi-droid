@@ -303,9 +303,9 @@ class ImsSession(
             val (security, useSecurity) = securityFrom(response)
             val akaChallenge = Digest.challengeFromNonce(challenge.nonce)
             val result = try {
-                aka.authenticate(identity, akaChallenge)
+                aka.authenticateIms(identity, akaChallenge)
             } catch (error: AkaException) {
-                throw ImsException("${if (isAtt) "ISIM" else "USIM"} AKA authentication failed: ${error.message}", error)
+                throw ImsException("IMS AKA authentication failed: ${error.message}", error)
             }
             val auts = result.auts
             if (auts != null) {
@@ -641,6 +641,11 @@ class ImsSession(
         for (via in vias) builder.header("Via", via)
         builder.header("From", request.value("From")).header("To", to).header("Call-ID", request.callId).header("CSeq", request.value("CSeq"))
         if (status == 405) builder.header("Allow", "REGISTER, INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE")
+        // TS 24.229: the UE names its access network in every request and response of a dialog, ACK and CANCEL aside.
+        // A network that enforces it has no location for the callee otherwise, and answers the caller with voicemail.
+        if (accessNetworkInfo.isNotEmpty() && request.method != "ACK" && request.method != "CANCEL") {
+            builder.header("P-Access-Network-Info", accessNetworkInfo)
+        }
         for ((name, value) in extraHeaders) builder.header(name, value)
         if (contentType != null) builder.body(contentType, body)
         return builder.build()

@@ -106,6 +106,10 @@ class AkaResult(
 interface AkaProvider {
     @Throws(AkaException::class)
     fun authenticate(identity: SimIdentity, challenge: AkaChallenge): AkaResult
+
+    /** The IMS registration challenge, which a card with an ISIM answers from it rather than the USIM. */
+    @Throws(AkaException::class)
+    fun authenticateIms(identity: SimIdentity, challenge: AkaChallenge): AkaResult = authenticate(identity, challenge)
 }
 
 open class AkaException(message: String, cause: Throwable? = null) : Exception(message, cause)
