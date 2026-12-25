@@ -63,6 +63,8 @@ import com.vowi.vowidroid.core.util.hexToBytes
 import com.vowi.vowidroid.data.CallSettings
 import android.os.Build
 import com.vowi.vowidroid.core.entitlement.EntitlementException
+import com.vowi.vowidroid.core.entitlement.AttEntitlement
+import com.vowi.vowidroid.core.entitlement.AttEntitlementClient
 import com.vowi.vowidroid.core.entitlement.EntitlementRequest
 import com.vowi.vowidroid.core.entitlement.EntitlementServers
 import com.vowi.vowidroid.core.entitlement.Ts43Client
@@ -600,9 +602,14 @@ object VowiCore {
         val engine = engines[lineId] ?: throw IOException("the line is not set up")
         val identity = engine.sim.identity()
         val profile = CarrierProfiles.resolve(identity)
-        val server = EntitlementStore.server(app, lineId)
-            ?: EntitlementServers.forPlmn(identity.homeMcc, identity.homeMnc)
-            ?: throw EntitlementException(app.getString(R.string.emergency_server_unknown))
+        // AT&T answers no TS.43 endpoint; their own web service stands in unless a server was set by hand.
+        val attWebService = profile.imsIdentityProfile == CarrierProfiles.IMS_ATT && EntitlementStore.server(app, lineId) == null
+        val server = when {
+            attWebService -> AttEntitlement.SERVICE_URL
+            else -> EntitlementStore.server(app, lineId)
+                ?: EntitlementServers.forPlmn(identity.homeMcc, identity.homeMnc)
+                ?: throw EntitlementException(app.getString(R.string.emergency_server_unknown))
+        }
         val eapIdentity = String(EapAka.permanentIdentity(identity, profile), Charsets.US_ASCII)
         // Carriers tend to answer only from their own network: with the SIM in the phone, ask over mobile data.
         val lease = if (placed[lineId]?.location is SimLocation.PhoneSlot) CarrierNetwork.request(app, 8_000) else null
@@ -622,7 +629,13 @@ object VowiCore {
             )
             CoreLog.i(TAG, "line $lineId: asking the entitlement server over ${if (lease != null) "mobile data" else "the default network"}")
             val answer = try {
-                client.queryVowifi(request)
+                if (attWebService) {
+                    AttEntitlementClient(transport, eapIdentity, identity.imei) { challenge ->
+                        engine.sim.aka.authenticate(identity, challenge)
+                    }.queryVowifi()
+                } else {
+                    client.queryVowifi(request)
+                }
             } catch (error: Exception) {
                 EntitlementStore.saveError(app, lineId, error.message ?: error.javaClass.simpleName)
                 CoreLog.w(TAG, "line $lineId: the entitlement check failed", error)
