@@ -39,7 +39,9 @@ import kotlinx.coroutines.launch
 /**
  * Keeps the native core and its WiFi Calling sessions alive while the UI is
  * closed. The tunnels need keepalives every 20 s and periodic IMS
- * re-registration, so the CPU and Wi-Fi are held awake while it runs.
+ * re-registration, so the CPU is held awake for the service's lifetime. The
+ * Wi-Fi high-performance lock only matters for call audio, so it is held just
+ * while a call is up.
  */
 class CoreService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -87,6 +89,8 @@ class CoreService : Service() {
         scope.launch {
             combine(VowiCore.status, VowiCore.registered, CallManager.state, uiVisible) { _, _, call, _ -> call }
                 .collect { call ->
+                    val active = call?.takeIf { it.phase != CallManager.Phase.INCOMING && it.phase != CallManager.Phase.ENDED }
+                    holdWifiLockForCall(active != null)
                     // A call outlives the setting that started it; nothing else keeps the locks held.
                     if (call == null && !needed(this@CoreService)) stopSelf() else promoteToForeground()
                 }
@@ -195,8 +199,9 @@ class CoreService : Service() {
             .build()
     }
 
-    // Held for the service's lifetime: without them Doze defers the tunnel's
-    // keepalive timers and the ePDG drops the session.
+    // The CPU lock is held for the service's lifetime: without it Doze defers
+    // the tunnel's keepalive timers and the ePDG drops the session. The Wi-Fi
+    // lock is created here but acquired only while a call is up.
     @Suppress("DEPRECATION", "WakelockTimeout")
     private fun acquireLocks() {
         wakeLock = getSystemService(PowerManager::class.java).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "VowiDroid:core").apply {
@@ -205,7 +210,16 @@ class CoreService : Service() {
         }
         wifiLock = applicationContext.getSystemService(WifiManager::class.java).createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "VowiDroid:core").apply {
             setReferenceCounted(false)
-            acquire()
+        }
+    }
+
+    /** Holds the Wi-Fi high-performance lock while a call is up, keeping its audio off Wi-Fi power save. */
+    private fun holdWifiLockForCall(active: Boolean) {
+        val lock = wifiLock ?: return
+        if (active) {
+            if (!lock.isHeld) lock.acquire()
+        } else if (lock.isHeld) {
+            lock.release()
         }
     }
 
