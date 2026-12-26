@@ -94,6 +94,17 @@ class MainActivity : ComponentActivity() {
         destinationFor(intent)?.let { destination.value = it }
     }
 
+    override fun onStart() {
+        super.onStart()
+        CoreService.setUiVisible(this, true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // With no line left on, the core stops here rather than holding the locks for a closed app.
+        CoreService.setUiVisible(this, false)
+    }
+
     override fun onResume() {
         super.onResume()
         // SIM access may have been granted from adb, or a card changed, while VowiDroid was in the background.

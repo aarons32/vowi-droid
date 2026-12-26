@@ -31,6 +31,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
@@ -68,6 +70,10 @@ class CoreService : Service() {
             stopSelf()
             return
         }
+        if (!needed(this)) {
+            stopSelf()
+            return
+        }
         if (!promoteToForeground()) {
             // Android 12+ refuses a background (e.g. sticky) restart; the next launch starts it again.
             stopSelf()
@@ -79,7 +85,11 @@ class CoreService : Service() {
         phoneSims = PhoneSims(this).also { sims -> simWatch = sims.watch { VowiCore.rescan() } }
         ContextCompat.registerReceiver(this, airplaneWatch, IntentFilter(Intent.ACTION_AIRPLANE_MODE_CHANGED), ContextCompat.RECEIVER_EXPORTED)
         scope.launch {
-            combine(VowiCore.status, VowiCore.registered, CallManager.state) { _, _, _ -> }.collect { promoteToForeground() }
+            combine(VowiCore.status, VowiCore.registered, CallManager.state, uiVisible) { _, _, call, _ -> call }
+                .collect { call ->
+                    // A call outlives the setting that started it; nothing else keeps the locks held.
+                    if (call == null && !needed(this@CoreService)) stopSelf() else promoteToForeground()
+                }
         }
         scope.launch {
             VowiCore.lines.collect {
@@ -91,6 +101,10 @@ class CoreService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (!UserAgreement.accepted(this)) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (!needed(this) && CallManager.state.value == null) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -211,9 +225,26 @@ class CoreService : Service() {
         const val ACTION_RESCAN = "com.vowi.vowidroid.RESCAN"
         private const val ACTION_REFRESH = "com.vowi.vowidroid.REFRESH"
 
-        /** Starts the service, once the user agreement has been accepted. */
+        private val visible = MutableStateFlow(false)
+        private val uiVisible = visible.asStateFlow()
+
+        /** Tracks whether the app has a screen open: the UI lists its lines from the running core. */
+        fun setUiVisible(context: Context, isVisible: Boolean) {
+            visible.value = isVisible
+            if (isVisible) start(context)
+        }
+
+        /**
+         * Whether the core has work to do: a line with Wi-Fi calling on, or a screen open.
+         * With every line off it stays stopped, so nothing holds the CPU or Wi-Fi awake.
+         */
+        fun needed(context: Context): Boolean =
+            visible.value || LineStore(context).all().any { it.enabled }
+
+        /** Starts the service, once the user agreement has been accepted and there is something to do. */
         fun start(context: Context, action: String? = null) {
             if (!UserAgreement.accepted(context)) return
+            if (!needed(context)) return
             ContextCompat.startForegroundService(context, Intent(context, CoreService::class.java).setAction(action))
         }
 
